@@ -377,6 +377,7 @@ app.get('/api/status', authenticate, (_req, res) => {
     ok: true,
     state: connectionState,
     connected: connectionState === 'connected',
+    supports_lid_replies: true,
     qr_ready: Boolean(latestQr),
     connected_at: connectedAt
   });
@@ -390,15 +391,17 @@ app.get('/api/qr', authenticate, (_req, res) => {
 });
 
 app.post('/api/send', authenticate, async (req, res) => {
-  const to = String(req.body?.to || '').replace(/[^0-9]/g, '');
+  const to = typeof req.body?.to === 'string' ? req.body.to.trim() : '';
+  const isPrivateId = /^\d{5,25}@lid$/.test(to);
+  const recipientJid = isPrivateId ? to : `${to}@s.whatsapp.net`;
   const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
-  if (!/^\d{7,15}$/.test(to)) return res.status(400).json({ ok: false, error: 'to_must_be_international_digits' });
+  if (!isPrivateId && !/^\d{7,15}$/.test(to)) return res.status(400).json({ ok: false, error: 'to_must_be_international_digits_or_lid' });
   if (!message || message.length > 4000) return res.status(400).json({ ok: false, error: 'message_required_max_4000_characters' });
   if (connectionState !== 'connected' || !sock) return res.status(503).json({ ok: false, error: 'whatsapp_not_connected' });
 
   try {
-    const result = await sock.sendMessage(`${to}@s.whatsapp.net`, { text: message });
-    res.status(202).json({ ok: true, message_id: result?.key?.id || null, chat_id: result?.key?.remoteJid || `${to}@s.whatsapp.net` });
+    const result = await sock.sendMessage(recipientJid, { text: message });
+    res.status(202).json({ ok: true, message_id: result?.key?.id || null, chat_id: result?.key?.remoteJid || recipientJid });
   } catch (error) {
     logger.error({ error: error.message }, 'Outbound send failed');
     void deliverWebhook('message.error', { operation: 'send', to, error: error.message });

@@ -196,6 +196,8 @@ async function startWhatsApp() {
         void deliverWebhook('message.inbound', {
           message_id: message.key.id || null,
           chat_id: message.key.remoteJid || null,
+          sender_pn: message.key.senderPn || message.key.remoteJidAlt || null,
+          push_name: message.pushName || null,
           participant: message.key.participant || null,
           from_me: false,
           timestamp: message.messageTimestamp ? Number(message.messageTimestamp) : null,

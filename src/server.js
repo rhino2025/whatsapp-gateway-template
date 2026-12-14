@@ -128,6 +128,133 @@ function unwrapMessage(message) {
   return { type: type.replace(/Message$/, '').toLowerCase(), text: null };
 }
 
+// Contact lookup uses only mappings supplied by WhatsApp; LID digits are never phone numbers.
+const contactById = new Map();
+const CONTACT_CACHE_LIMIT = 10000;
+const CONTACT_CACHE_FILE = path.join(AUTH_DIR, 'gateway-contact-mappings.json');
+let contactCacheLoaded = false;
+let contactCacheTimer = null;
+
+function phoneJid(value) {
+  if (typeof value !== 'string') return null;
+  const match = value.match(/^(\d{7,15})(?::\d+)?@(?:s\.whatsapp\.net|c\.us)$/);
+  return match ? `${match[1]}@s.whatsapp.net` : null;
+}
+
+function lidJid(value) {
+  if (typeof value !== 'string') return null;
+  const match = value.match(/^(\d{5,25})(?::\d+)?@lid$/);
+  return match ? `${match[1]}@lid` : null;
+}
+
+function cacheContact(contact, persist = true) {
+  if (!contact || typeof contact !== 'object') return;
+  const pn = phoneJid(contact.phoneNumber) || phoneJid(contact.id) || phoneJid(contact.jid);
+  const lid = lidJid(contact.lid) || lidJid(contact.id);
+  const name = [contact.notify, contact.name, contact.verifiedName]
+    .find(value => typeof value === 'string' && value.trim());
+  const ids = [pn, lid].filter(Boolean);
+  if (!ids.length) return;
+  const previous = ids.map(id => contactById.get(id)).find(Boolean) || {};
+  const entry = { pn: pn || previous.pn || null, name: name ? name.slice(0, 256) : previous.name || null };
+  for (const id of ids) {
+    contactById.delete(id);
+    contactById.set(id, entry);
+  }
+  while (contactById.size > CONTACT_CACHE_LIMIT) contactById.delete(contactById.keys().next().value);
+  if (persist && !contactCacheTimer) {
+    contactCacheTimer = setTimeout(() => {
+      contactCacheTimer = null;
+      saveContactCache();
+    }, 250);
+    contactCacheTimer.unref?.();
+  }
+}
+
+function saveContactCache() {
+  const temporaryFile = `${CONTACT_CACHE_FILE}.tmp`;
+  try {
+    fs.writeFileSync(temporaryFile, JSON.stringify([...contactById]), { mode: 0o600 });
+    fs.renameSync(temporaryFile, CONTACT_CACHE_FILE);
+  } catch {
+    logger.warn('Contact mapping cache could not be saved');
+  }
+}
+
+function loadContactCache() {
+  if (contactCacheLoaded) return;
+  contactCacheLoaded = true;
+  try {
+    if (!fs.existsSync(CONTACT_CACHE_FILE)) return;
+    if (fs.statSync(CONTACT_CACHE_FILE).size > 8 * 1024 * 1024) return;
+    const entries = JSON.parse(fs.readFileSync(CONTACT_CACHE_FILE, 'utf8'));
+    if (!Array.isArray(entries)) return;
+    for (const item of entries.slice(-CONTACT_CACHE_LIMIT)) {
+      if (!Array.isArray(item) || item.length !== 2) continue;
+      const [id, entry] = item;
+      cacheContact({ id, phoneNumber: entry?.pn, notify: entry?.name }, false);
+    }
+  } catch {
+    logger.warn('Contact mapping cache could not be loaded');
+  }
+}
+
+async function resolveSender(socket, message) {
+  const key = message.key || {};
+  // A group chat is not a person's identity. Preserve existing group handling.
+  if (typeof key.remoteJid === 'string' && key.remoteJid.endsWith('@g.us')) {
+    return { pn: null, name: message.pushName || null, source: 'unresolved' };
+  }
+  const directPn = phoneJid(key.senderPn) || phoneJid(key.remoteJidAlt) || phoneJid(key.remoteJid);
+  const lid = lidJid(key.remoteJid) || lidJid(key.remoteJidAlt);
+  if (directPn) {
+    cacheContact({ id: directPn, lid, notify: message.pushName });
+    return { pn: directPn, name: message.pushName || contactById.get(directPn)?.name || null, source: 'message' };
+  }
+  const cached = lid && contactById.get(lid);
+  if (cached?.pn) {
+    return { pn: cached.pn, name: message.pushName || cached.name || null, source: 'contacts' };
+  }
+  // Available in newer Baileys releases; deliberately feature-detected for 6.7.18.
+  const mapping = socket.signalRepository?.lidMapping;
+  if (lid && typeof mapping?.getPNForLID === 'function') {
+    let timer;
+    try {
+      const result = await Promise.race([
+        Promise.resolve().then(() => mapping.getPNForLID(lid)),
+        new Promise(resolve => { timer = setTimeout(() => resolve(null), 1500); })
+      ]);
+      const pn = phoneJid(result);
+      if (pn) {
+        cacheContact({ id: pn, lid, notify: message.pushName || cached?.name });
+        return { pn, name: message.pushName || cached?.name || null, source: 'lid_mapping' };
+      }
+    } catch {
+      // A failed lookup must not discard or delay the incoming message indefinitely.
+      logger.warn('Sender number lookup unavailable; preserving WhatsApp identity');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return { pn: null, name: message.pushName || cached?.name || null, source: 'unresolved' };
+}
+
+async function forwardInboundMessage(socket, message) {
+  const sender = await resolveSender(socket, message);
+  const content = unwrapMessage(message.message);
+  await deliverWebhook('message.inbound', {
+    message_id: message.key.id || null,
+    chat_id: message.key.remoteJid || null,
+    sender_pn: sender.pn,
+    sender_number_source: sender.source,
+    push_name: sender.name,
+    participant: message.key.participant || null,
+    from_me: false,
+    timestamp: message.messageTimestamp ? Number(message.messageTimestamp) : null,
+    ...content
+  });
+}
+
 async function startWhatsApp() {
   if (isStarting || loggedOut) return;
   isStarting = true;
@@ -137,6 +264,7 @@ async function startWhatsApp() {
 
   try {
     fs.mkdirSync(AUTH_DIR, { recursive: true });
+    loadContactCache();
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     const { version } = await fetchLatestBaileysVersion();
     const socket = makeWASocket({
@@ -153,6 +281,18 @@ async function startWhatsApp() {
     });
     sock = socket;
     socket.ev.on('creds.update', saveCreds);
+
+    const rememberContacts = contacts => {
+      if (socket !== sock) return;
+      for (const contact of contacts || []) cacheContact(contact);
+    };
+    socket.ev.on('contacts.upsert', rememberContacts);
+    socket.ev.on('contacts.update', rememberContacts);
+    socket.ev.on('messaging-history.set', ({ contacts }) => rememberContacts(contacts));
+    // This event is supported by Baileys 6.7.18 when a contact shares their number.
+    socket.ev.on('chats.phoneNumberShare', ({ lid, jid }) => {
+      if (socket === sock) cacheContact({ id: jid, lid });
+    });
 
     socket.ev.on('connection.update', update => {
       if (socket !== sock) return;
@@ -192,16 +332,8 @@ async function startWhatsApp() {
       if (type !== 'notify') return;
       for (const message of messages || []) {
         if (!message.message || message.key.fromMe || message.key.remoteJid === 'status@broadcast') continue;
-        const content = unwrapMessage(message.message);
-        void deliverWebhook('message.inbound', {
-          message_id: message.key.id || null,
-          chat_id: message.key.remoteJid || null,
-          sender_pn: message.key.senderPn || message.key.remoteJidAlt || null,
-          push_name: message.pushName || null,
-          participant: message.key.participant || null,
-          from_me: false,
-          timestamp: message.messageTimestamp ? Number(message.messageTimestamp) : null,
-          ...content
+        void forwardInboundMessage(socket, message).catch(() => {
+          logger.error('Inbound message forwarding failed');
         });
       }
     });
@@ -300,6 +432,8 @@ app.listen(PORT, '0.0.0.0', () => {
 });
 
 async function shutdown(signal) {
+  if (contactCacheTimer) clearTimeout(contactCacheTimer);
+  if (contactCacheLoaded) saveContactCache();
   logger.info({ signal }, 'Shutting down');
   if (reconnectTimer) clearTimeout(reconnectTimer);
   try { if (sock) sock.end(undefined); } catch {}

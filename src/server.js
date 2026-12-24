@@ -379,7 +379,7 @@ app.get('/api/status', authenticate, (_req, res) => {
     connected: connectionState === 'connected',
     supports_lid_replies: true,
     qr_ready: Boolean(latestQr),
-    connected_at: connectedAt
+    connected_at: connectedAt, phone_number: connectionState === 'connected' ? sock?.user?.id?.split('@')[0].split(':')[0] || null : null
   });
 });
 
